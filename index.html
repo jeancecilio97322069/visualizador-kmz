@@ -5219,31 +5219,36 @@ async function loadImgCors(url){
   try{ return await loadImg(url); }
   catch(e){ const pu=proxied(url); if(pu) return await loadImg(pu); throw e; }
 }
-// mosaico 2x2 de tiles 512 no z6 (~1,1 km/px), centrado no ponto -> intensidade 0..1 por pixel
+// mosaico 3x3 de tiles 512 no z7 (máximo do plano grátis, ~0,6 km/px), com o ponto no tile do meio.
+// Antes era 2x2 no z6: a previsão ficava com manchas maiores/borradas que o radar e
+// cortada em quadrado (a chuva fora do quadrado "sumia").
+const MOS_Z=7, MOS_T=3;
 async function mosaico(path,p){
-  const Z=6, gp=map.project(L.latLng(p.lat,p.lng),Z+1); // tiles 512 no z6 = projeção 256 no z7
-  const x0=Math.round(gp.x/512)-1, y0=Math.round(gp.y/512)-1;
-  const cv=document.createElement('canvas'); cv.width=1024; cv.height=1024;
+  const Z=MOS_Z, T=MOS_T, S=T*512, PZ=Z+1;     // tiles 512 no zZ = projeção 256 no z(Z+1)
+  const gp=map.project(L.latLng(p.lat,p.lng),PZ);
+  const x0=Math.floor(gp.x/512)-1, y0=Math.floor(gp.y/512)-1;
+  const cv=document.createElement('canvas'); cv.width=S; cv.height=S;
   const cx=cv.getContext('2d',{willReadFrequently:true});
-  const n=1<<Z;
-  await Promise.all([0,1].flatMap(a=>[0,1].map(async b=>{
+  const n=1<<Z, idx=[]; for(let a=0;a<T;a++) for(let b=0;b<T;b++) idx.push([a,b]);
+  await Promise.all(idx.map(async ([a,b])=>{
     const tx=((x0+a)%n+n)%n, ty=y0+b; if(ty<0||ty>=n) return;
     const im=await loadImgCors(CL.rv.host+path+'/512/'+Z+'/'+tx+'/'+ty+'/'+RV_COLOR+'/0_0.png');
     cx.drawImage(im,a*512,b*512);
-  })));
-  const d=cx.getImageData(0,0,1024,1024).data; // lança SecurityError se "tainted"
-  const I=new Float32Array(1024*1024);
+  }));
+  const d=cx.getImageData(0,0,S,S).data; // lança SecurityError se "tainted"
+  const I=new Float32Array(S*S);
   for(let k=0,o=0;k<I.length;k++,o+=4){
     const al=d[o+3]; if(al<40) continue;
     const r=d[o],g=d[o+1],b=d[o+2];
     // Universal Blue: azuis = fraca/moderada; amarelo/laranja = forte; vermelho/rosa = muito forte (aprox.)
     I[k]= (r>170&&g<120)?1 : (r>170)?0.75 : (b>150&&r<90&&g<140)?0.35 : 0.5;
   }
-  return {I,cv,x0,y0,Z,p};
+  const kmpx=40075.016686*Math.cos(p.lat*Math.PI/180)/(512*n); // km por pixel do mosaico
+  return {I,cv,x0,y0,Z,PZ,S,p,kmpx};
 }
-function reduz(I,f){ // média em blocos f×f
-  const N=1024/f, R=new Float32Array(N*N);
-  for(let y=0;y<1024;y++) for(let x=0;x<1024;x++){ const v=I[y*1024+x]; if(v) R[((y/f)|0)*N+((x/f)|0)]+=v; }
+function reduz(I,f,S){ // média em blocos f×f
+  S=S||1024; const N=S/f, R=new Float32Array(N*N);
+  for(let y=0;y<S;y++) for(let x=0;x<S;x++){ const v=I[y*S+x]; if(v) R[((y/f)|0)*N+((x/f)|0)]+=v; }
   for(let k=0;k<R.length;k++) R[k]/=f*f;
   return {R,N};
 }
@@ -5282,9 +5287,9 @@ async function analisaRadar(past){
   }
   CL.comp=mB; CL.compPath=past[iB];
   el('clRdSt').textContent='Radar: último quadro '+hhmm(new Date(past[iB].time*1000))+' · atualiza a cada 10 min.';
-  const f=4, A=reduz(mA.I,f), B=reduz(mB.I,f);
-  const gp=map.project(L.latLng(p.lat,p.lng),7), cxp=(gp.x-mA.x0*512)/f, cyp=(gp.y-mA.y0*512)/f;
-  const mpp=40075016.686*Math.cos(p.lat*Math.PI/180)/32768*f; // m por pixel reduzido
+  const f=4*(1<<(mA.Z-6)), A=reduz(mA.I,f,mA.S), B=reduz(mB.I,f,mB.S); // ~4,5 km por célula, como antes
+  const gp=map.project(L.latLng(p.lat,p.lng),mA.PZ), cxp=(gp.x-mA.x0*512)/f, cyp=(gp.y-mA.y0*512)/f;
+  const mpp=mA.kmpx*1000*f; // m por pixel reduzido
   const raioPx=Math.round(350000/mpp), smax=Math.min(24,Math.round(100000/mpp)); // até ~150 km/h
   const c=correlaciona(A.R,B.R,A.N,cxp,cyp,raioPx,smax);
   const dtH=(past[iB].time-past[iA].time)/3600;
@@ -5308,14 +5313,29 @@ function calcMovimento(){
   desenhaCorredor(); renderETA();
   if(CL.comp && CL.mot && !CL.frames.some(f=>f.kind==='nc')) montaNowcast();
 }
+// cópia do mosaico com as bordas esmaecidas: a previsão não termina numa linha reta
+function esfumaBordas(src){
+  const W=src.width, H=src.height, F=Math.round(W*0.12);
+  const cv=document.createElement('canvas'); cv.width=W; cv.height=H;
+  const cx=cv.getContext('2d'); cx.drawImage(src,0,0);
+  cx.globalCompositeOperation='destination-in';
+  const gh=cx.createLinearGradient(0,0,W,0);
+  gh.addColorStop(0,'rgba(0,0,0,0)'); gh.addColorStop(F/W,'#000'); gh.addColorStop(1-F/W,'#000'); gh.addColorStop(1,'rgba(0,0,0,0)');
+  cx.fillStyle=gh; cx.fillRect(0,0,W,H);
+  const gv=cx.createLinearGradient(0,0,0,H);
+  gv.addColorStop(0,'rgba(0,0,0,0)'); gv.addColorStop(F/H,'#000'); gv.addColorStop(1-F/H,'#000'); gv.addColorStop(1,'rgba(0,0,0,0)');
+  cx.fillStyle=gv; cx.fillRect(0,0,W,H);
+  return cv;
+}
 function montaNowcast(){
   if(!CL.comp||!CL.mot) { mostraQuadro(); return; }
   const m=CL.comp, base=CL.compPath.time*1000, p=m.p;
   if(CL.nowOv){ CL.nowOv.remove(); CL.nowOv=null; }
-  const bnds=(sx,sy)=>L.latLngBounds(map.unproject(L.point(m.x0*512+sx,m.y0*512+sy),7), map.unproject(L.point((m.x0+2)*512+sx,(m.y0+2)*512+sy),7));
+  const T=m.S/512;
+  const bnds=(sx,sy)=>L.latLngBounds(map.unproject(L.point(m.x0*512+sx,m.y0*512+sy),m.PZ), map.unproject(L.point((m.x0+T)*512+sx,(m.y0+T)*512+sy),m.PZ));
   CL.nowOv=CropOverlay({opacity:0,zIndex:361,className:'cl-rv'});
-  CL.nowOv.set(m.cv,bnds(0,0));
-  const mpp=40075016.686*Math.cos(p.lat*Math.PI/180)/32768;
+  CL.nowOv.set(esfumaBordas(m.cv),bnds(0,0));
+  const mpp=m.kmpx*1000;
   CL.frames=CL.frames.filter(f=>f.kind==='past');
   for(let k=1;k<=6;k++){
     const h=k/6, sx=CL.mot.e*1000*h/mpp, sy=-CL.mot.n*1000*h/mpp;
@@ -5345,14 +5365,14 @@ function desenhaCorredor(){
 // ETA: para cada pixel de chuva, quando ele passa a menos de w km do ponto andando com o vetor de movimento
 function calculaETA(){
   const p=getPt(), m=CL.mot; if(!p||!CL.comp) return null;
-  const c=CL.comp, gp=map.project(L.latLng(p.lat,p.lng),7);
-  const px=gp.x-c.x0*512, py=gp.y-c.y0*512, mpp=40075016.686*Math.cos(p.lat*Math.PI/180)/32768/1000; // km/px
+  const c=CL.comp, gp=map.project(L.latLng(p.lat,p.lng),c.PZ), S=c.S;
+  const px=gp.x-c.x0*512, py=gp.y-c.y0*512, mpp=c.kmpx; // km/px
   const R=Math.round(300/mpp), w=8;
   const spd=m?Math.hypot(m.e,m.n):0;
   let sobre=0, perto=null, eta=null; const cand=[];
-  for(let y=Math.max(0,Math.round(py-R));y<Math.min(1024,py+R);y+=2)
-    for(let x=Math.max(0,Math.round(px-R));x<Math.min(1024,px+R);x+=2){
-      const v=c.I[y*1024+x]; if(!v) continue;
+  for(let y=Math.max(0,Math.round(py-R));y<Math.min(S,py+R);y+=2)
+    for(let x=Math.max(0,Math.round(px-R));x<Math.min(S,px+R);x+=2){
+      const v=c.I[y*S+x]; if(!v) continue;
       const e=(x-px)*mpp, n=-(y-py)*mpp, d=Math.hypot(e,n);
       if(d>300) continue;
       if(d<4) sobre=Math.max(sobre,v);
