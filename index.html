@@ -6140,7 +6140,9 @@ function libs(){
 }
 
 /* ---------- perímetro ---------- */
-const polyOf=f=>[f.geom.ring,...(f.geom.holes||[])].map(r=>r.map(p=>[p.lng,p.lat]));
+// anéis sempre fechados (1º ponto repetido no fim): o catálogo STAC recusa anel aberto
+const fechaAnel=r=>{ const a=r[0],b=r[r.length-1]; return (a[0]!==b[0]||a[1]!==b[1])?r.concat([[a[0],a[1]]]):r; };
+const polyOf=f=>[f.geom.ring,...(f.geom.holes||[])].map(r=>r.map(p=>[p.lng,p.lat])).filter(r=>r.length>2).map(fechaAnel);
 const isPoly=f=>f&&f.type==='polygon'&&f.geom&&f.geom.ring&&f.geom.ring.length>2;
 function visPolys(){ return features.filter(f=>isPoly(f)&&f.visible!==false); }
 function selPoly(){ const a=document.querySelector('.feat.active'); const f=a&&features.find(x=>x.el===a); return isPoly(f)?f:null; }
